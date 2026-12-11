@@ -228,11 +228,7 @@ button {
 
 .lights {
   position: absolute;
-  top: 0;
-  left: 50%;
-  width: calc(var(--wheel) * 1.064);
-  aspect-ratio: 1;
-  translate: -50% calc(var(--wheel) * -0.032);
+  inset: -3.2%;
   pointer-events: none;
   z-index: 2;
 }
