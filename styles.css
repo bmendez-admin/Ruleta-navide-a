@@ -809,6 +809,75 @@ kbd {
   z-index: 0;
 }
 
+.intro {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: radial-gradient(circle at 50% 40%, rgb(26 33 37 / 0.9), rgb(10 13 15 / 0.97));
+}
+
+.intro[hidden] {
+  display: none;
+}
+
+.intro.closing {
+  animation: fade-out 0.5s ease forwards;
+}
+
+.intro-card {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  animation: card-in 0.8s cubic-bezier(0.18, 1.25, 0.4, 1) both;
+}
+
+.intro-logo {
+  width: min(280px, 60vw);
+  height: auto;
+}
+
+.intro-kicker {
+  margin: 28px 0 0;
+  font-size: clamp(13px, 1.3vw, 17px);
+  font-weight: 700;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--gold);
+}
+
+.intro-title {
+  margin: 10px 0 0;
+  max-width: 14ch;
+  font-size: clamp(32px, 5vw, 72px);
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+}
+
+.intro-btn {
+  margin-top: 36px;
+  padding: 17px 48px;
+  font-size: 19px;
+  animation: pulse 2.2s 1s ease-in-out infinite;
+}
+
+.intro-note {
+  margin: 16px 0 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+@keyframes pulse {
+  50% {
+    box-shadow:
+      inset 0 -4px 0 #3b5724,
+      0 0 0 10px rgb(104 152 64 / 0.18);
+  }
+}
+
 @media (max-width: 899px), (orientation: portrait) and (max-width: 1199px) {
   :root {
     --wheel: min(82vw, 62svh, 640px);
@@ -1033,6 +1102,8 @@ kbd {
   .reveal-joiner,
   .reveal-second,
   .primary-btn,
+  .intro-card,
+  .intro-btn,
   .result-list li {
     animation-duration: 0.01ms !important;
     animation-delay: 0s !important;

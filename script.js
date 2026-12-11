@@ -21,9 +21,8 @@ const CONFIG = {
   storageKey: 'posada-admira-ruleta-v1',
   spinMs: 7500,
   minTurns: 6,
-  musicVolume: 0.85,
-  musicFadeInMs: 600,
-  musicFadeOutMs: 1400,
+  musicVolume: 0.7,
+  musicFadeInMs: 1500,
   tickVolume: 0.08,
   chimeVolume: 0.22,
   segmentColors: [
@@ -63,6 +62,8 @@ const dom = {
   revealJoiner: $('#reveal-joiner'),
   revealSecond: $('#reveal-second'),
   closeReveal: $('#btn-close-reveal'),
+  intro: $('#intro'),
+  start: $('#btn-start'),
   mute: $('#btn-mute'),
   fullscreen: $('#btn-fullscreen'),
   music: $('#music'),
@@ -78,6 +79,7 @@ const state = {
   pairs: [],
   selectedGiver: null,
   muted: false,
+  started: false,
   spinning: false,
   revealOpen: false,
   rotation: 0,
@@ -323,7 +325,7 @@ function updateHint() {
 }
 
 function canSpin() {
-  if (state.spinning || state.revealOpen) return false;
+  if (!state.started || state.spinning || state.revealOpen) return false;
   if (state.mode === 'rifa') return rifaPool().length > 0;
   return Boolean(state.selectedGiver) && state.entries.length > 0;
 }
@@ -571,8 +573,9 @@ function fadeMusic(target, duration, onDone) {
 }
 
 function startMusic() {
-  if (state.muted || !musicAvailable) return;
+  if (!state.started || state.muted || !musicAvailable) return;
   const audio = dom.music;
+  if (!audio.paused) return;
   audio.volume = 0;
   const playing = audio.play();
   if (playing && typeof playing.catch === 'function') {
@@ -582,11 +585,6 @@ function startMusic() {
     });
   }
   fadeMusic(CONFIG.musicVolume, CONFIG.musicFadeInMs);
-}
-
-function stopMusic() {
-  if (dom.music.paused) return;
-  fadeMusic(0, CONFIG.musicFadeOutMs, () => dom.music.pause());
 }
 
 function markMusicMissing() {
@@ -600,7 +598,7 @@ function setMuted(muted) {
   if (muted) {
     cancelAnimationFrame(musicFade);
     dom.music.pause();
-  } else if (state.spinning) {
+  } else {
     startMusic();
   }
   saveState();
@@ -628,14 +626,13 @@ function spin() {
   const current = state.rotation;
   const aligned = (((-target - current) % turn) + turn) % turn;
   const finalRotation = current + (CONFIG.minTurns + randomInt(3)) * turn + aligned;
-  const duration = prefersReducedMotion ? 1200 : CONFIG.spinMs;
+  const duration = CONFIG.spinMs;
 
   state.spinning = true;
   dom.body.classList.add('is-spinning');
   setHint('Girando…');
   updateControls();
   getAudioContext();
-  startMusic();
 
   const startTime = performance.now();
   let lastIndex = indexUnderPointer(current, total);
@@ -667,7 +664,6 @@ function spin() {
 function finishSpin(result) {
   state.spinning = false;
   dom.body.classList.remove('is-spinning');
-  stopMusic();
 
   if (state.mode === 'rifa') {
     state.winners = [...state.winners, result];
@@ -721,6 +717,24 @@ function closeReveal() {
     swapWheel();
     dom.hub.focus({ preventScroll: true });
   }, prefersReducedMotion ? 0 : 350);
+}
+
+function startShow() {
+  if (state.started) return;
+  state.started = true;
+  getAudioContext();
+  startMusic();
+  dom.intro.classList.add('closing');
+  window.setTimeout(
+    () => {
+      dom.intro.hidden = true;
+      dom.intro.classList.remove('closing');
+      updateHint();
+      updateControls();
+      dom.hub.focus({ preventScroll: true });
+    },
+    prefersReducedMotion ? 0 : 500,
+  );
 }
 
 function toggleFullscreen() {
@@ -827,6 +841,7 @@ function buildLights() {
 
 function bindEvents() {
   dom.hub.addEventListener('click', spin);
+  dom.start.addEventListener('click', startShow);
   dom.closeReveal.addEventListener('click', closeReveal);
   dom.tabs.forEach((tab) => tab.addEventListener('click', () => setMode(tab.dataset.mode)));
   dom.resets.forEach((button) =>
@@ -841,6 +856,13 @@ function bindEvents() {
 
   document.addEventListener('keydown', (event) => {
     if (event.repeat) return;
+    if (!state.started) {
+      if (event.code === 'Space' || event.key === 'Enter') {
+        event.preventDefault();
+        startShow();
+      }
+      return;
+    }
     if (event.code === 'Space') {
       event.preventDefault();
       if (state.revealOpen) closeReveal();
@@ -880,6 +902,7 @@ function init() {
   render();
   snowBack.start();
   dom.snowFg.style.display = 'none';
+  dom.start.focus({ preventScroll: true });
   document.fonts?.ready.then(drawWheel);
 }
 
