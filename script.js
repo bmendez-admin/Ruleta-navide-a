@@ -1,6 +1,6 @@
 'use strict';
 
-const PARTICIPANTS = [
+const EXCHANGE_PARTICIPANTS = Object.freeze([
   'Paola Mendez',
   'Bryan Mendez',
   'Carlos Carrillo',
@@ -13,12 +13,37 @@ const PARTICIPANTS = [
   'Vicky González',
   'Victor Contreras',
   'Lorenza Méndez',
-  'Dariana',
+  'Dariana Flores',
   'Jennifer Jimenez',
-];
+]);
+
+const RAFFLE_GROUPS = Object.freeze({
+  general: Object.freeze({
+    label: 'General',
+    names: Object.freeze([
+      'Paola Mendez',
+      'Bryan Mendez',
+      'Carlos Carrillo',
+      'Aldair Espinoza',
+      'Dafne Mazatan',
+      'Mariana Gutiérrez',
+      'Diana Barajas',
+      'Alethia Moreno',
+      'Vicky González',
+      'Victor Contreras',
+      'Lorenza Méndez',
+    ]),
+  }),
+  nuevos: Object.freeze({
+    label: 'Nuevos ingresos',
+    names: Object.freeze(['Dariana Flores', 'Jennifer Jimenez']),
+  }),
+});
+
+const RAFFLE_GROUP_IDS = Object.keys(RAFFLE_GROUPS);
 
 const CONFIG = {
-  storageKey: 'posada-admira-ruleta-v1',
+  storageKey: 'posada-admira-ruleta-v2',
   spinMs: 7500,
   minTurns: 6,
   musicVolume: 0.7,
@@ -33,6 +58,11 @@ const CONFIG = {
   ],
   separator: 'rgba(251, 176, 64, 0.85)',
   lights: 28,
+  videoFolder: 'assets/videos/',
+  videoExtension: '.mp4',
+  videoDuckVolume: 0.12,
+  videoDuckMs: 600,
+  videoStartDelayMs: 450,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -48,15 +78,26 @@ const dom = {
   tabs: [...document.querySelectorAll('.mode-tab')],
   views: [...document.querySelectorAll('.panel-view')],
   resets: [...document.querySelectorAll('[data-reset]')],
+  rifaGroups: $('#rifa-groups'),
   rifaList: $('#rifa-list'),
   rifaEmpty: $('#rifa-empty'),
   rifaCounter: $('#rifa-counter'),
-  ixGivers: $('#ix-givers'),
+  ixTurn: $('#ix-turn'),
+  ixTurnName: $('#ix-turn-name'),
+  pickGiver: $('#btn-pick-giver'),
+  randomGiver: $('#btn-random-giver'),
+  picker: $('#picker'),
+  pickerGrid: $('#picker-grid'),
+  pickerProgress: $('#picker-progress'),
+  pickerRandom: $('#btn-picker-random'),
+  pickerSpin: $('#btn-picker-spin'),
+  pickerClose: $('#btn-picker-close'),
   ixList: $('#ix-list'),
   ixEmpty: $('#ix-empty'),
   ixCounter: $('#ix-counter'),
   reveal: $('#reveal'),
   revealCard: $('.reveal-card'),
+  revealMedia: $('#reveal-media'),
   revealKicker: $('#reveal-kicker'),
   revealTitle: $('#reveal-title'),
   revealJoiner: $('#reveal-joiner'),
@@ -75,9 +116,12 @@ const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)
 
 const state = {
   mode: 'rifa',
-  winners: [],
+  raffleGroup: 'general',
+  winners: emptyWinners(),
   pairs: [],
   selectedGiver: null,
+  pickerOpen: false,
+  shuffling: false,
   muted: false,
   started: false,
   spinning: false,
@@ -89,6 +133,16 @@ const state = {
 let musicAvailable = true;
 let audioContext = null;
 let musicFade = null;
+let winnerVideo = null;
+let videoStartTimer = null;
+let videoDucking = false;
+let shuffleTimer = null;
+let pendingSwap = null;
+let highlightGiver = null;
+
+function emptyWinners() {
+  return Object.fromEntries(RAFFLE_GROUP_IDS.map((group) => [group, []]));
+}
 
 function randomInt(max) {
   const buffer = new Uint32Array(1);
@@ -100,9 +154,9 @@ function randomUnit() {
   return randomInt(1_000_000) / 1_000_000;
 }
 
-function uniqueValidNames(list) {
+function uniqueValidNames(list, allowed) {
   if (!Array.isArray(list)) return [];
-  return [...new Set(list.filter((name) => PARTICIPANTS.includes(name)))];
+  return [...new Set(list.filter((name) => allowed.includes(name)))];
 }
 
 function sanitizePairs(list) {
@@ -112,8 +166,8 @@ function sanitizePairs(list) {
   return list.filter((pair) => {
     const valid =
       pair &&
-      PARTICIPANTS.includes(pair.giver) &&
-      PARTICIPANTS.includes(pair.receiver) &&
+      EXCHANGE_PARTICIPANTS.includes(pair.giver) &&
+      EXCHANGE_PARTICIPANTS.includes(pair.receiver) &&
       pair.giver !== pair.receiver &&
       !givers.has(pair.giver) &&
       !receivers.has(pair.receiver);
@@ -129,12 +183,21 @@ function loadState() {
   try {
     const saved = JSON.parse(localStorage.getItem(CONFIG.storageKey) ?? 'null');
     if (!saved) return;
-    state.winners = uniqueValidNames(saved.winners);
+    const savedWinners = saved.winners && typeof saved.winners === 'object' ? saved.winners : {};
+    state.winners = Object.fromEntries(
+      RAFFLE_GROUP_IDS.map((group) => [
+        group,
+        uniqueValidNames(savedWinners[group], RAFFLE_GROUPS[group].names),
+      ]),
+    );
     state.pairs = sanitizePairs(saved.pairs);
     state.muted = saved.muted === true;
     state.mode = saved.mode === 'intercambio' ? 'intercambio' : 'rifa';
+    state.raffleGroup = RAFFLE_GROUP_IDS.includes(saved.raffleGroup)
+      ? saved.raffleGroup
+      : 'general';
   } catch {
-    state.winners = [];
+    state.winners = emptyWinners();
     state.pairs = [];
   }
 }
@@ -148,6 +211,7 @@ function saveState() {
         pairs: state.pairs,
         muted: state.muted,
         mode: state.mode,
+        raffleGroup: state.raffleGroup,
       }),
     );
   } catch {
@@ -155,18 +219,27 @@ function saveState() {
   }
 }
 
-function rifaPool() {
-  return PARTICIPANTS.filter((name) => !state.winners.includes(name));
+function raffleGroup() {
+  return RAFFLE_GROUPS[state.raffleGroup];
+}
+
+function raffleWinners(group = state.raffleGroup) {
+  return state.winners[group];
+}
+
+function rifaPool(group = state.raffleGroup) {
+  const winners = raffleWinners(group);
+  return RAFFLE_GROUPS[group].names.filter((name) => !winners.includes(name));
 }
 
 function pendingGivers() {
   const given = new Set(state.pairs.map((pair) => pair.giver));
-  return PARTICIPANTS.filter((name) => !given.has(name));
+  return EXCHANGE_PARTICIPANTS.filter((name) => !given.has(name));
 }
 
 function pendingReceivers() {
   const received = new Set(state.pairs.map((pair) => pair.receiver));
-  return PARTICIPANTS.filter((name) => !received.has(name));
+  return EXCHANGE_PARTICIPANTS.filter((name) => !received.has(name));
 }
 
 function eligibleReceivers(giver) {
@@ -284,7 +357,7 @@ function applyRotation() {
 
 function indexUnderPointer(rotation, total) {
   const turn = Math.PI * 2;
-  const angle = (((-rotation % turn) + turn) % turn);
+  const angle = ((-rotation % turn) + turn) % turn;
   return Math.floor(angle / (turn / total)) % total;
 }
 
@@ -307,10 +380,13 @@ function escapeHtml(text) {
 function updateHint() {
   if (state.mode === 'rifa') {
     const remaining = rifaPool().length;
+    const label = escapeHtml(raffleGroup().label);
     if (remaining === 0) {
-      setHint('¡La rifa terminó! Todos tienen regalo.');
+      setHint(`<strong>${label}</strong> · ¡Sección completa! Todos tienen regalo.`);
     } else {
-      setHint(`Quedan <strong>${remaining}</strong> por ganar · presiona <strong>Girar</strong>`);
+      setHint(
+        `<strong>${label}</strong> · Quedan <strong>${remaining}</strong> por ganar · presiona <strong>Girar</strong>`,
+      );
     }
     return;
   }
@@ -318,28 +394,48 @@ function updateHint() {
   if (pendingGivers().length === 0) {
     setHint('¡Intercambio completo! Felices fiestas.');
   } else if (!state.selectedGiver) {
-    setHint('Elige en el panel <strong>quién regala</strong> para girar la ruleta.');
+    setHint('Presiona <strong>Girar</strong> para elegir quién regala.');
   } else {
-    setHint(`Regala <strong>${escapeHtml(state.selectedGiver)}</strong> · presiona <strong>Girar</strong>`);
+    setHint(
+      `Regala <strong>${escapeHtml(state.selectedGiver)}</strong> · presiona <strong>Girar</strong>`,
+    );
   }
 }
 
+function isBusy() {
+  return state.spinning || state.revealOpen || state.shuffling;
+}
+
 function canSpin() {
-  if (!state.started || state.spinning || state.revealOpen) return false;
+  if (!state.started || isBusy() || state.pickerOpen) return false;
   if (state.mode === 'rifa') return rifaPool().length > 0;
   return Boolean(state.selectedGiver) && state.entries.length > 0;
 }
 
+function canOpenPicker() {
+  if (!state.started || isBusy() || state.pickerOpen) return false;
+  return state.mode === 'intercambio' && pendingGivers().length > 0;
+}
+
 function updateControls() {
-  const busy = state.spinning || state.revealOpen;
-  dom.hub.disabled = !canSpin();
+  const busy = isBusy() || state.pickerOpen;
+  dom.hub.disabled = !(canSpin() || (canOpenPicker() && !state.selectedGiver));
   dom.tabs.forEach((tab) => {
     tab.disabled = busy;
   });
   dom.resets.forEach((button) => {
     button.disabled = busy;
   });
-  dom.ixGivers.querySelectorAll('button').forEach((button) => {
+  const pending = pendingGivers();
+  dom.pickerGrid.querySelectorAll('.picker-option').forEach((option) => {
+    option.disabled = state.shuffling;
+  });
+  dom.randomGiver.disabled = busy || pending.length === 0;
+  dom.pickGiver.disabled = busy || pending.length === 0;
+  dom.pickerRandom.disabled = state.shuffling || pending.length === 0;
+  dom.pickerSpin.disabled = state.shuffling || !state.selectedGiver;
+  dom.pickerClose.disabled = state.shuffling;
+  dom.rifaGroups.querySelectorAll('button').forEach((button) => {
     button.disabled = busy;
   });
   document.querySelectorAll('.restore-btn').forEach((button) => {
@@ -347,10 +443,49 @@ function updateControls() {
   });
 }
 
+function buildRaffleGroups() {
+  dom.rifaGroups.replaceChildren(
+    ...RAFFLE_GROUP_IDS.map((group) => {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.className = 'segment-option';
+      option.dataset.group = group;
+      option.setAttribute('role', 'radio');
+      const label = document.createElement('span');
+      label.className = 'segment-label';
+      label.textContent = RAFFLE_GROUPS[group].label;
+      const count = document.createElement('span');
+      count.className = 'segment-count';
+      count.setAttribute('aria-hidden', 'true');
+      option.append(label, count);
+      option.addEventListener('click', () => setRaffleGroup(group));
+      return option;
+    }),
+  );
+}
+
+function renderRaffleGroups() {
+  dom.rifaGroups.querySelectorAll('.segment-option').forEach((option) => {
+    const group = option.dataset.group;
+    const selected = group === state.raffleGroup;
+    const won = raffleWinners(group).length;
+    const total = RAFFLE_GROUPS[group].names.length;
+    option.setAttribute('aria-checked', String(selected));
+    option.tabIndex = selected ? 0 : -1;
+    option.setAttribute(
+      'aria-label',
+      `${RAFFLE_GROUPS[group].label}, ${won} de ${total} ganadores`,
+    );
+    option.querySelector('.segment-count').textContent = `${won}/${total}`;
+  });
+}
+
 function renderRifaPanel() {
-  dom.rifaCounter.textContent = `${state.winners.length} de ${PARTICIPANTS.length}`;
+  const winners = raffleWinners();
+  dom.rifaCounter.textContent = `${winners.length} de ${raffleGroup().names.length}`;
+  renderRaffleGroups();
   dom.rifaList.replaceChildren(
-    ...state.winners.map((name) => {
+    ...winners.map((name) => {
       const item = document.createElement('li');
       const label = document.createElement('span');
       label.className = 'name';
@@ -365,48 +500,89 @@ function renderRifaPanel() {
       return item;
     }),
   );
-  dom.rifaEmpty.hidden = state.winners.length > 0;
+  dom.rifaEmpty.hidden = winners.length > 0;
+}
+
+function buildPickerOptions() {
+  dom.pickerGrid.replaceChildren(
+    ...EXCHANGE_PARTICIPANTS.map((name) => {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.className = 'picker-option';
+      option.dataset.name = name;
+      option.setAttribute('role', 'radio');
+      option.textContent = name;
+      option.addEventListener('click', () => setGiver(name));
+      return option;
+    }),
+  );
+}
+
+function renderGiverSelection() {
+  const pending = pendingGivers();
+  const complete = pending.length === 0;
+  dom.ixTurnName.textContent = complete
+    ? 'Intercambio completo'
+    : (state.selectedGiver ?? 'Nadie elegido');
+  dom.ixTurn.classList.toggle('has-giver', Boolean(state.selectedGiver));
+  dom.ixTurn.classList.toggle('is-complete', complete);
+  dom.ixTurn.classList.toggle('is-shuffling', state.shuffling);
+  dom.pickerGrid.querySelectorAll('.picker-option').forEach((option) => {
+    option.hidden = !pending.includes(option.dataset.name);
+    option.setAttribute('aria-checked', String(state.selectedGiver === option.dataset.name));
+  });
+  dom.pickerProgress.textContent = `Intercambio · Faltan ${pending.length} por regalar`;
 }
 
 function renderIntercambioPanel() {
-  dom.ixCounter.textContent = `${state.pairs.length} de ${PARTICIPANTS.length}`;
+  dom.ixCounter.textContent = `${state.pairs.length} de ${EXCHANGE_PARTICIPANTS.length}`;
 
   const givers = pendingGivers();
   if (state.selectedGiver && !givers.includes(state.selectedGiver)) {
     state.selectedGiver = null;
   }
+  if (!state.selectedGiver && !state.shuffling && givers.length === 1) {
+    state.selectedGiver = givers[0];
+  }
 
-  dom.ixGivers.replaceChildren(
-    ...givers.map((name) => {
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = 'giver-chip';
-      chip.setAttribute('role', 'radio');
-      chip.setAttribute('aria-checked', String(state.selectedGiver === name));
-      chip.textContent = name;
-      chip.addEventListener('click', () => selectGiver(name));
-      return chip;
-    }),
-  );
+  renderGiverSelection();
+
+  const latest = state.revealOpen ? null : highlightGiver;
+  if (latest) highlightGiver = null;
 
   dom.ixList.replaceChildren(
-    ...state.pairs.map((pair) => {
-      const item = document.createElement('li');
-      const label = document.createElement('span');
-      label.className = 'name';
-      const arrow = document.createElement('span');
-      arrow.className = 'arrow';
-      arrow.textContent = '→';
-      label.append(pair.giver, ' ', arrow, ' ', pair.receiver);
-      const undo = document.createElement('button');
-      undo.type = 'button';
-      undo.className = 'restore-btn';
-      undo.textContent = 'Deshacer';
-      undo.setAttribute('aria-label', `Deshacer ${pair.giver} le regala a ${pair.receiver}`);
-      undo.addEventListener('click', () => undoPair(pair.giver));
-      item.append(label, undo);
-      return item;
-    }),
+    ...state.pairs
+      .map((pair, index) => ({ pair, number: index + 1 }))
+      .reverse()
+      .map(({ pair, number }) => {
+        const item = document.createElement('li');
+        item.dataset.n = String(number);
+        if (pair.giver === latest) item.classList.add('is-new');
+        const label = document.createElement('span');
+        label.className = 'name';
+        const giver = document.createElement('span');
+        giver.className = 'pair-giver';
+        giver.textContent = pair.giver;
+        const receiver = document.createElement('span');
+        receiver.className = 'pair-receiver';
+        const arrow = document.createElement('span');
+        arrow.className = 'arrow';
+        arrow.textContent = '→';
+        arrow.setAttribute('aria-hidden', 'true');
+        receiver.append(arrow, pair.receiver);
+        const sr = document.createElement('span');
+        sr.className = 'sr-only';
+        sr.textContent = ' le regala a ';
+        label.append(giver, sr, receiver);
+        const undo = document.createElement('button');
+        undo.type = 'button';
+        undo.className = 'restore-btn';
+        undo.textContent = 'Deshacer';
+        undo.setAttribute('aria-label', `Deshacer ${pair.giver} le regala a ${pair.receiver}`);
+        undo.addEventListener('click', () => undoPair(pair.giver));
+        item.append(label, undo);
+        return item;
+      }),
   );
 
   dom.ixEmpty.hidden = state.pairs.length > 0;
@@ -431,6 +607,7 @@ function swapWheel() {
     render();
     return;
   }
+  pendingSwap?.cancel();
   const animation = dom.wheel.animate(
     [
       { opacity: 1, scale: 1 },
@@ -438,7 +615,9 @@ function swapWheel() {
     ],
     { duration: 180, easing: 'ease-in' },
   );
+  pendingSwap = animation;
   animation.onfinish = () => {
+    pendingSwap = null;
     render();
     dom.wheel.animate(
       [
@@ -457,6 +636,26 @@ function setMode(mode) {
   swapWheel();
 }
 
+function setRaffleGroup(group) {
+  if (state.spinning || state.revealOpen || !RAFFLE_GROUP_IDS.includes(group)) return;
+  if (group === state.raffleGroup) return;
+  state.raffleGroup = group;
+  saveState();
+  renderRaffleGroups();
+  swapWheel();
+  revealWheelIfHidden();
+}
+
+function handleRaffleGroupKeys(event) {
+  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const index = RAFFLE_GROUP_IDS.indexOf(state.raffleGroup);
+  const next = RAFFLE_GROUP_IDS[(index + step + RAFFLE_GROUP_IDS.length) % RAFFLE_GROUP_IDS.length];
+  setRaffleGroup(next);
+  dom.rifaGroups.querySelector(`[data-group="${next}"]`)?.focus();
+}
+
 function revealWheelIfHidden() {
   const box = dom.wheel.getBoundingClientRect();
   const visible = box.top >= 0 && box.bottom <= window.innerHeight;
@@ -468,16 +667,102 @@ function revealWheelIfHidden() {
   }
 }
 
-function selectGiver(name) {
-  if (state.spinning || state.revealOpen) return;
-  state.selectedGiver = state.selectedGiver === name ? null : name;
+function setGiver(name) {
+  if (isBusy() || !pendingGivers().includes(name)) return;
+  if (state.selectedGiver === name) return;
+  state.selectedGiver = name;
+  renderGiverSelection();
+  updateControls();
   swapWheel();
-  if (state.selectedGiver) revealWheelIfHidden();
+  if (!state.pickerOpen) revealWheelIfHidden();
+}
+
+function pickRandomGiver() {
+  if (isBusy() || state.mode !== 'intercambio') return;
+  const pending = pendingGivers();
+  if (pending.length === 0) return;
+  const chosen = pending[randomInt(pending.length)];
+  if (pending.length === 1 || prefersReducedMotion) {
+    finishRandomGiver(chosen);
+    return;
+  }
+
+  const delays = [55, 55, 60, 65, 70, 80, 90, 105, 120, 140, 165, 195, 230];
+  state.shuffling = true;
+  updateControls();
+  let previous = state.selectedGiver;
+  let step = 0;
+
+  const tick = () => {
+    if (step === delays.length) {
+      finishRandomGiver(chosen);
+      return;
+    }
+    const isLast = step === delays.length - 1;
+    const options = pending.filter((name) => name !== previous && (isLast || name !== chosen));
+    const name = isLast ? chosen : (options[randomInt(options.length)] ?? chosen);
+    previous = name;
+    state.selectedGiver = name;
+    renderGiverSelection();
+    playTick();
+    shuffleTimer = window.setTimeout(tick, delays[step]);
+    step += 1;
+  };
+
+  tick();
+}
+
+function finishRandomGiver(name) {
+  window.clearTimeout(shuffleTimer);
+  state.shuffling = false;
+  state.selectedGiver = null;
+  setGiver(name);
+  renderGiverSelection();
+  updateControls();
+  playChime();
+  const target = state.pickerOpen ? dom.pickerSpin : dom.hub;
+  target.focus({ preventScroll: true });
+}
+
+function openPicker() {
+  if (!canOpenPicker()) return;
+  state.pickerOpen = true;
+  renderGiverSelection();
+  dom.picker.classList.remove('closing');
+  dom.picker.hidden = false;
+  updateControls();
+  const target =
+    dom.pickerGrid.querySelector('.picker-option[aria-checked="true"]:not([hidden])') ??
+    dom.pickerGrid.querySelector('.picker-option:not([hidden])');
+  window.setTimeout(() => target?.focus({ preventScroll: true }), 50);
+}
+
+function closePicker() {
+  if (!state.pickerOpen || state.shuffling) return;
+  state.pickerOpen = false;
+  dom.picker.classList.add('closing');
+  updateControls();
+  window.setTimeout(
+    () => {
+      if (state.pickerOpen) return;
+      dom.picker.hidden = true;
+      dom.picker.classList.remove('closing');
+    },
+    prefersReducedMotion ? 0 : 250,
+  );
+  if (!state.spinning) dom.hub.focus({ preventScroll: true });
+}
+
+function spinFromPicker() {
+  if (!state.pickerOpen || state.shuffling || !state.selectedGiver) return;
+  closePicker();
+  revealWheelIfHidden();
+  spin();
 }
 
 function restoreWinner(name) {
   if (state.spinning || state.revealOpen) return;
-  state.winners = state.winners.filter((winner) => winner !== name);
+  state.winners[state.raffleGroup] = raffleWinners().filter((winner) => winner !== name);
   saveState();
   swapWheel();
 }
@@ -491,10 +776,10 @@ function undoPair(giver) {
 
 function resetMode(mode) {
   if (state.spinning || state.revealOpen) return;
-  const label = mode === 'rifa' ? 'la rifa' : 'el intercambio';
+  const label = mode === 'rifa' ? `la rifa de ${raffleGroup().label}` : 'el intercambio';
   if (!window.confirm(`¿Reiniciar ${label}? Todos regresan a la ruleta.`)) return;
   if (mode === 'rifa') {
-    state.winners = [];
+    state.winners[state.raffleGroup] = [];
   } else {
     state.pairs = [];
     state.selectedGiver = null;
@@ -572,6 +857,10 @@ function fadeMusic(target, duration, onDone) {
   musicFade = requestAnimationFrame(step);
 }
 
+function musicTarget() {
+  return videoDucking ? CONFIG.videoDuckVolume : CONFIG.musicVolume;
+}
+
 function startMusic() {
   if (!state.started || state.muted || !musicAvailable) return;
   const audio = dom.music;
@@ -584,7 +873,13 @@ function startMusic() {
       markMusicMissing();
     });
   }
-  fadeMusic(CONFIG.musicVolume, CONFIG.musicFadeInMs);
+  fadeMusic(musicTarget(), CONFIG.musicFadeInMs);
+}
+
+function setMusicDucking(active) {
+  if (videoDucking === active) return;
+  videoDucking = active;
+  if (!dom.music.paused) fadeMusic(musicTarget(), CONFIG.videoDuckMs);
 }
 
 function markMusicMissing() {
@@ -601,7 +896,95 @@ function setMuted(muted) {
   } else {
     startMusic();
   }
+  if (winnerVideo) winnerVideo.element.muted = muted;
   saveState();
+}
+
+function videoFileFor(name) {
+  const slug = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return `${CONFIG.videoFolder}${slug}${CONFIG.videoExtension}`;
+}
+
+function prepareWinnerVideo(name) {
+  discardWinnerVideo();
+  const element = document.createElement('video');
+  element.className = 'reveal-video';
+  element.playsInline = true;
+  element.preload = 'auto';
+  element.muted = state.muted;
+  element.disablePictureInPicture = true;
+  element.setAttribute('playsinline', '');
+  element.setAttribute('aria-label', `Video para ${name}`);
+
+  const video = { name, element, failed: false };
+  element.addEventListener('loadedmetadata', () => {
+    if (element.videoWidth > 0 && element.videoHeight > 0) {
+      element.style.setProperty('--video-ratio', String(element.videoWidth / element.videoHeight));
+    }
+    if (winnerVideo === video) showWinnerVideo();
+  });
+  element.addEventListener('error', () => {
+    video.failed = true;
+    if (winnerVideo === video) hideWinnerVideo();
+  });
+  element.addEventListener('play', () => setMusicDucking(true));
+  element.addEventListener('pause', () => setMusicDucking(false));
+
+  element.src = videoFileFor(name);
+  winnerVideo = video;
+}
+
+function attachWinnerVideo() {
+  if (!winnerVideo || winnerVideo.failed) return;
+  dom.revealMedia.replaceChildren(winnerVideo.element);
+  if (winnerVideo.element.readyState >= HTMLMediaElement.HAVE_METADATA) showWinnerVideo();
+}
+
+function showWinnerVideo() {
+  if (!state.revealOpen || !winnerVideo || winnerVideo.failed) return;
+  if (!dom.revealMedia.contains(winnerVideo.element)) return;
+  if (!dom.revealMedia.hidden) return;
+  dom.revealMedia.hidden = false;
+  dom.revealCard.classList.add('has-video');
+  window.clearTimeout(videoStartTimer);
+  videoStartTimer = window.setTimeout(playWinnerVideo, CONFIG.videoStartDelayMs);
+}
+
+function playWinnerVideo() {
+  if (!state.revealOpen || !winnerVideo || winnerVideo.failed) return;
+  const element = winnerVideo.element;
+  const playing = element.play();
+  if (playing && typeof playing.catch === 'function') {
+    playing.catch(() => {
+      if (winnerVideo?.element === element && !winnerVideo.failed) element.controls = true;
+    });
+  }
+}
+
+function hideWinnerVideo() {
+  window.clearTimeout(videoStartTimer);
+  dom.revealMedia.hidden = true;
+  dom.revealMedia.replaceChildren();
+  dom.revealCard.classList.remove('has-video');
+  setMusicDucking(false);
+}
+
+function discardWinnerVideo() {
+  window.clearTimeout(videoStartTimer);
+  if (winnerVideo) {
+    const element = winnerVideo.element;
+    winnerVideo = null;
+    element.pause();
+    element.removeAttribute('src');
+    element.load();
+    element.remove();
+  }
+  setMusicDucking(false);
 }
 
 function easeOut(t) {
@@ -615,6 +998,15 @@ function flashPointer() {
 }
 
 function spin() {
+  if (state.mode === 'intercambio' && !state.selectedGiver) {
+    openPicker();
+    return;
+  }
+  if (pendingSwap) {
+    pendingSwap.cancel();
+    pendingSwap = null;
+    render();
+  }
   if (!canSpin()) return;
 
   const entries = [...state.entries];
@@ -627,6 +1019,8 @@ function spin() {
   const aligned = (((-target - current) % turn) + turn) % turn;
   const finalRotation = current + (CONFIG.minTurns + randomInt(3)) * turn + aligned;
   const duration = CONFIG.spinMs;
+
+  if (state.mode === 'rifa') prepareWinnerVideo(entries[winnerIndex]);
 
   state.spinning = true;
   dom.body.classList.add('is-spinning');
@@ -666,12 +1060,14 @@ function finishSpin(result) {
   dom.body.classList.remove('is-spinning');
 
   if (state.mode === 'rifa') {
-    state.winners = [...state.winners, result];
+    state.winners[state.raffleGroup] = [...raffleWinners(), result];
     saveState();
     openReveal({ kicker: '¡Felicidades!', title: result });
+    attachWinnerVideo();
   } else {
     const giver = state.selectedGiver;
     state.pairs = [...state.pairs, { giver, receiver: result }];
+    highlightGiver = giver;
     state.selectedGiver = null;
     saveState();
     openReveal({ kicker: 'Intercambio de regalos', title: giver, second: result });
@@ -687,6 +1083,9 @@ function openReveal({ kicker, title, second }) {
   dom.revealSecond.hidden = !isPair;
   dom.revealSecond.textContent = second ?? '';
   dom.revealCard.classList.toggle('is-pair', isPair);
+  dom.revealCard.classList.remove('has-video');
+  dom.revealMedia.hidden = true;
+  dom.revealMedia.replaceChildren();
 
   dom.reveal.classList.remove('closing');
   dom.reveal.hidden = false;
@@ -697,6 +1096,7 @@ function openReveal({ kicker, title, second }) {
   dom.revealTitle = clone.querySelector('#reveal-title');
   dom.revealJoiner = clone.querySelector('#reveal-joiner');
   dom.revealSecond = clone.querySelector('#reveal-second');
+  dom.revealMedia = clone.querySelector('#reveal-media');
   dom.closeReveal = clone.querySelector('#btn-close-reveal');
   dom.closeReveal.addEventListener('click', closeReveal);
 
@@ -708,15 +1108,22 @@ function openReveal({ kicker, title, second }) {
 
 function closeReveal() {
   if (!state.revealOpen) return;
+  discardWinnerVideo();
   dom.reveal.classList.add('closing');
-  window.setTimeout(() => {
-    dom.reveal.hidden = true;
-    dom.reveal.classList.remove('closing');
-    snowFront.stop();
-    state.revealOpen = false;
-    swapWheel();
-    dom.hub.focus({ preventScroll: true });
-  }, prefersReducedMotion ? 0 : 350);
+  window.setTimeout(
+    () => {
+      dom.reveal.hidden = true;
+      dom.reveal.classList.remove('closing');
+      snowFront.stop();
+      dom.revealMedia.hidden = true;
+      dom.revealMedia.replaceChildren();
+      dom.revealCard.classList.remove('has-video');
+      state.revealOpen = false;
+      swapWheel();
+      dom.hub.focus({ preventScroll: true });
+    },
+    prefersReducedMotion ? 0 : 350,
+  );
 }
 
 function startShow() {
@@ -770,7 +1177,7 @@ function createSnow(canvas, { density, speed, size, opacity }) {
     canvas.width = width * ratio;
     canvas.height = height * ratio;
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-    const count = Math.round((width * height) / 1_000_000 * density);
+    const count = Math.round(((width * height) / 1_000_000) * density);
     flakes = Array.from({ length: count }, () => makeFlake(true));
   };
 
@@ -844,6 +1251,15 @@ function bindEvents() {
   dom.start.addEventListener('click', startShow);
   dom.closeReveal.addEventListener('click', closeReveal);
   dom.tabs.forEach((tab) => tab.addEventListener('click', () => setMode(tab.dataset.mode)));
+  dom.rifaGroups.addEventListener('keydown', handleRaffleGroupKeys);
+  dom.randomGiver.addEventListener('click', pickRandomGiver);
+  dom.pickGiver.addEventListener('click', openPicker);
+  dom.pickerRandom.addEventListener('click', pickRandomGiver);
+  dom.pickerSpin.addEventListener('click', spinFromPicker);
+  dom.pickerClose.addEventListener('click', closePicker);
+  dom.picker.addEventListener('click', (event) => {
+    if (event.target === dom.picker) closePicker();
+  });
   dom.resets.forEach((button) =>
     button.addEventListener('click', () => resetMode(button.dataset.reset)),
   );
@@ -866,11 +1282,15 @@ function bindEvents() {
     if (event.code === 'Space') {
       event.preventDefault();
       if (state.revealOpen) closeReveal();
+      else if (state.pickerOpen) spinFromPicker();
       else spin();
     } else if (event.key === 'Escape' || (event.key === 'Enter' && state.revealOpen)) {
       if (state.revealOpen) {
         event.preventDefault();
         closeReveal();
+      } else if (state.pickerOpen) {
+        event.preventDefault();
+        closePicker();
       }
     } else if (event.key.toLowerCase() === 'm') {
       setMuted(!state.muted);
@@ -897,6 +1317,8 @@ function bindEvents() {
 function init() {
   loadState();
   buildLights();
+  buildRaffleGroups();
+  buildPickerOptions();
   bindEvents();
   setMuted(state.muted);
   render();
